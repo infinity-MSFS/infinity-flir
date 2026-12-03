@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Infinity Simulations LLC.
+# SPDX-License-Identifier: MIT
+
 [package]
 name = "flir-live"
 description = "Dev tool: live FLIR tuner. Streams the MD-10 nose viewport (colour + depth) from the injected bridge and develops the thermal image on the CPU with live sensor/environment sliders, colour and thermal side by side."

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Cloud compositing from the colour layer (moved from flir-live).
 //!
 //! The sim renders volumetric clouds into the nose colour target but they

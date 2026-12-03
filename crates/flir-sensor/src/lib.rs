@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! `flir-sensor` — the sensor model that turns scene band-radiance into the
 //! displayed FLIR image.
 //!

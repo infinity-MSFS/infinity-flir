@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! `flir-env` — the [`Environment`] type and the derived atmospheric and solar
 //! values the thermal scene model consumes.
 //!

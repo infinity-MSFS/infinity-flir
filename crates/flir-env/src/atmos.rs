@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Atmospheric derived values: lapse rate, humidity estimation, and the
 //! band-dependent atmospheric extinction coefficient used by the scene model's
 //! path-radiance term `τ = exp(−k·range)`.

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! `flir-scene` — the thermal scene model.
 //!
 //! Turns a captured frame (depth, G-buffer, cloud layer, with the exact

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Material classes and their thermal properties.
 //!
 //! The classifier produces *soft weights* over these classes from G-buffer

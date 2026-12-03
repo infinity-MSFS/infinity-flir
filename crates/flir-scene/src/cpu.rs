@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! CPU scene-radiance proxies: turn a captured depth (and optional normals)
 //! frame plus an [`Environment`] into a single-channel in-band radiance frame
 //! for the sensor model. This is the honest subset of the full `scene.hlsl`

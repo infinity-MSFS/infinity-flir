@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! The FLIR picture's wire between the Infinity Manager and an in-sim gauge.
 //!
 //! The manager develops the thermal image beside the sim (infinity-viewports

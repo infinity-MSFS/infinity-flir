@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 // flir-scene — thermal scene model (SM 6.0, compiled with DXC in the bridge).
 // Produces per-pixel in-band scene radiance (R16_FLOAT) the sensor model
 // develops. Mirrors docs/thermal-model.md step for step. Parameter layout

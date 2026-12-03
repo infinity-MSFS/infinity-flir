@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Infinity Simulations LLC.
+# SPDX-License-Identifier: MIT
+
 [package]
 name = "flir-pipeline"
 description = "Headless FLIR develop: viewports layers (depth + colour) + environment -> thermal scene -> sensor -> 8-bit gray, cropped and resampled for a display. What flir-live does per frame, without the UI."

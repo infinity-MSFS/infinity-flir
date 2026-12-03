@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Band-integrated Planck radiance and its inverse, precomputed as a lookup.
 //!
 //! The scene model needs `B(T)` — the blackbody radiance integrated over the

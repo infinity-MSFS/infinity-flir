@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Row-parallel loops on std threads (no thread-pool dependency).
 //!
 //! Every per-pixel stage of the develop is independent per row, so a frame

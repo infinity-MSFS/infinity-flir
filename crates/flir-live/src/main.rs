@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! `flir-live` — live FLIR tuner.
 //!
 //! Attaches to the running sim through `infinity-viewports-host` exactly as the Manager would,

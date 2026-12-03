@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Infinity Simulations LLC.
+# SPDX-License-Identifier: MIT
+
 [package]
 name = "flir-sensor"
 description = "Sensor model: AGC, detail enhancement, noise, FPN, halo, polarity, palette. CPU reference plus embedded HLSL."

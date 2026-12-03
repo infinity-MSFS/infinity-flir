@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Fallback tiers: fail closed, automatically, and report which inputs were
 //! available. The develop picks the highest tier its captured layers support.
 

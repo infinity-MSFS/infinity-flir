@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! The headless FLIR develop — `flir-live`'s per-frame path without egui, for
 //! a production consumer (the Infinity Manager).
 //!

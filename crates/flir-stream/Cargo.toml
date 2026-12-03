@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Infinity Simulations LLC.
+# SPDX-License-Identifier: MIT
+
 [package]
 name = "flir-stream"
 description = "The FLIR picture's wire: the gauge's state report, the frame codec, chunking and reassembly. Shared by the manager (sender) and the in-sim WASM gauge (receiver); builds for wasm32."

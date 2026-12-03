@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! The stream's raw layer bytes → floats (moved from flir-live).
 
 use flir_sensor::par;

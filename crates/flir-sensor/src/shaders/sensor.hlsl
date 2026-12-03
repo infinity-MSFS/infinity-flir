@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 // flir-sensor — real-time sensor model (SM 6.0, compiled with DXC in the
 // bridge). Mirrors the CPU reference in cpu.rs stage-for-stage. AGC limits and
 // the plateau CDF are computed from the PREVIOUS frame's histogram on the CPU

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! CPU reference implementation of the sensor pipeline. The per-pixel stages
 //! run row-parallel on std threads ([`par`]); the real-time path is the
 //! HLSL. `flir-live` and the Infinity Manager run this on the streamed

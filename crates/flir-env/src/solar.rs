@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Solar position (NOAA Solar Calculator algorithm).
 //!
 //! Used when the engine does not expose a sun direction. Inputs are UTC and

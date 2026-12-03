@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! FLIR settings shared by the flir crates: band, polarity, palette, sensor
 //! parameters, environment, and HUD geometry. Moved out of
 //! infinity-viewports-protocol at protocol v2; the bridge never read them.
