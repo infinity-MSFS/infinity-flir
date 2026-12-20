@@ -27,15 +27,20 @@ pub struct RgbaFrame {
 }
 
 /// Per-sensor persistent state (AGC smoothing, column FPN pattern, frame
-/// counter). Kept across frames by the caller.
+/// counter, and the working buffers, kept so a frame allocates nothing).
+/// Kept across frames by the caller.
 pub struct SensorState {
     agc_lo: f32,
     agc_hi: f32,
     agc_init: bool,
     frame: u32,
     fpn_cols: Vec<f32>,
-    base: Vec<f32>,
+    /// The AGC-stretched frame.
+    lin: Vec<f32>,
+    /// Its horizontal box blur.
     tmp: Vec<f32>,
+    /// `v.powf(gamma)` over `0..=1`, for the gamma it was built with.
+    gamma_lut: (f32, Vec<f32>),
 }
 
 impl Default for SensorState {
@@ -46,27 +51,85 @@ impl Default for SensorState {
             agc_init: false,
             frame: 0,
             fpn_cols: Vec::new(),
-            base: Vec::new(),
+            lin: Vec::new(),
             tmp: Vec::new(),
+            gamma_lut: (f32::NAN, Vec::new()),
         }
     }
 }
+
+/// Steps in the gamma table. The curve is read with linear interpolation,
+/// whose error at this spacing is under a thousandth of an 8-bit level for
+/// any gamma the look allows.
+const GAMMA_STEPS: usize = 4096;
+
+/// The detail pass's box-blur radius, pixels.
+const DETAIL_RADIUS: usize = 6;
 
 impl SensorState {
     pub fn reset(&mut self) {
         *self = SensorState::default();
     }
 
-    /// Run the full pipeline. `sensor` holds the tunables.
+    /// Run the full pipeline to an RGBA picture. `sensor` holds the tunables.
     pub fn process(&mut self, src: &ScalarFrame, sensor: &Sensor) -> RgbaFrame {
+        let pal = sensor.palette();
+        let mut rgba = vec![0u8; src.w * src.h * 4];
+        self.develop(src, sensor, 4, &mut rgba, |v, px| {
+            let c = palette_rgb(pal, v);
+            px[0] = to_u8(c[0]);
+            px[1] = to_u8(c[1]);
+            px[2] = to_u8(c[2]);
+            px[3] = 255;
+        });
+        RgbaFrame {
+            w: src.w,
+            h: src.h,
+            rgba,
+        }
+    }
+
+    /// Run the full pipeline to one intensity byte per pixel, into `out`
+    /// (resized to `w * h`): what [`process`](Self::process) draws, as a
+    /// display that tints the picture itself wants it. With the GRAY palette
+    /// that is the picture; with a coloured one the brightest channel stands
+    /// in.
+    pub fn process_gray(&mut self, src: &ScalarFrame, sensor: &Sensor, out: &mut Vec<u8>) {
+        let pal = sensor.palette();
+        out.clear();
+        out.resize(src.w * src.h, 0);
+        self.develop(src, sensor, 1, out, |v, px| {
+            px[0] = match pal {
+                flir_types::Palette::Gray => to_u8(v.clamp(0.0, 1.0)),
+                _ => {
+                    let c = palette_rgb(pal, v);
+                    to_u8(c[0]).max(to_u8(c[1])).max(to_u8(c[2]))
+                }
+            };
+        });
+    }
+
+    /// The pipeline, writing each pixel's final intensity through `put`
+    /// into its `ch` bytes of `out`.
+    fn develop(
+        &mut self,
+        src: &ScalarFrame,
+        sensor: &Sensor,
+        ch: usize,
+        out: &mut [u8],
+        put: impl Fn(f32, &mut [u8]) + Sync,
+    ) {
         let p = &sensor.params;
         let (w, h) = (src.w, src.h);
         let n = w * h;
+        if n == 0 || src.data.len() < n || out.len() < n * ch {
+            return;
+        }
         self.frame = self.frame.wrapping_add(1);
 
         // 1. AGC: percentile limits (smoothed) blended with plateau histogram EQ.
         let (lo, hi) = if p.agc != 0 {
-            let (plo, phi) = percentile_limits(&src.data, p.agc_clip);
+            let (plo, phi) = percentile_limits(&src.data[..n], p.agc_clip);
             if !self.agc_init {
                 self.agc_lo = plo;
                 self.agc_hi = phi;
@@ -85,27 +148,60 @@ impl SensorState {
         };
         let span = (hi - lo).max(1e-4);
 
-        // Linear-stretch each pixel; optionally blend plateau-equalized value.
-        let mut lin = vec![0.0f32; n];
-        par::rows(&mut lin, w, |y, row| {
-            for (o, &v) in row.iter_mut().zip(&src.data[y * w..]) {
+        // Linear-stretch each pixel, counting the plateau histogram of the
+        // result in the same pass.
+        let plateau = (p.agc != 0 && p.agc_plateau > 0.0).then_some(p.agc_plateau);
+        self.lin.resize(n, 0.0);
+        let lin = &mut self.lin[..n];
+        let hists = par::row_bands(lin, w, |first, band| {
+            let mut hist = [0u32; CDF_BINS];
+            for (o, &v) in band.iter_mut().zip(&src.data[first * w..]) {
                 *o = ((v - lo) / span).clamp(0.0, 1.0);
+                if plateau.is_some() {
+                    hist[(o.clamp(0.0, 1.0) * (CDF_BINS - 1) as f32) as usize] += 1;
+                }
             }
+            hist
         });
-        if p.agc != 0 && p.agc_plateau > 0.0 {
-            let cdf = plateau_cdf(&lin, 0.02);
-            let blend = p.agc_plateau;
-            par::rows(&mut lin, w, |_, row| {
-                for o in row {
-                    *o += (cdf.lookup(*o) - *o) * blend;
+        let cdf = plateau.map(|blend| (plateau_cdf(merge(hists), n, 0.02), blend));
+
+        // 2. The plateau blend, and the base/detail split's horizontal box
+        // blur of the blended row (the vertical half is in the last pass).
+        let detail = p.detail != 0;
+        if detail {
+            self.tmp.resize(n, 0.0);
+        }
+        if cdf.is_some() || detail {
+            let r = DETAIL_RADIUS as isize;
+            let inv = 1.0 / (2 * r + 1) as f32;
+            // Both buffers are walked a row at a time by the same band.
+            let mut none = [];
+            let tmp: &mut [f32] = if detail {
+                &mut self.tmp[..n]
+            } else {
+                &mut none
+            };
+            let blur = SharedRows::new(tmp, w);
+            par::rows(lin, w, |y, row| {
+                if let Some((cdf, blend)) = &cdf {
+                    for o in row.iter_mut() {
+                        *o += (cdf.lookup(*o) - *o) * blend;
+                    }
+                }
+                if detail {
+                    // SAFETY: `rows` hands each row index to exactly one
+                    // call, so no two calls take the same row of `tmp`.
+                    let out = unsafe { blur.row(y) };
+                    let s = &*row;
+                    let at = |x: isize| s[x.clamp(0, w as isize - 1) as usize];
+                    let mut acc: f32 = (-r..=r).map(at).sum();
+                    for (x, o) in out.iter_mut().enumerate() {
+                        let x = x as isize;
+                        *o = acc * inv;
+                        acc += at(x + r + 1) - at(x - r);
+                    }
                 }
             });
-        }
-
-        // 2. Base/detail split (box blur); the detail is added back in the
-        // per-pixel pass below.
-        if p.detail != 0 {
-            box_blur(&lin, w, h, 6, &mut self.tmp, &mut self.base);
         }
         if p.column_fpn != 0 && self.fpn_cols.len() != w {
             self.fpn_cols = (0..w)
@@ -116,53 +212,119 @@ impl SensorState {
         // 3-5. Detail, gamma, brightness, FPN, noise, vignette, polarity and
         // palette, fused into one pass per pixel (the same order as the
         // stages they replace).
-        let detail = (p.detail != 0).then_some((&self.base, 1.0 + p.detail_gain));
+        let lin = &self.lin[..n];
+        let tmp = &self.tmp;
+        let detail = detail.then_some(1.0 + p.detail_gain);
         let gamma = ((p.gamma - 1.0).abs() > 1e-3).then(|| p.gamma.max(1e-3));
+        if let Some(g) = gamma
+            && (self.gamma_lut.0 != g || self.gamma_lut.1.len() != GAMMA_STEPS + 2)
+        {
+            // One past the end, so the top of the range interpolates too.
+            let table = (0..GAMMA_STEPS + 2)
+                .map(|i| (i.min(GAMMA_STEPS) as f32 / GAMMA_STEPS as f32).powf(g))
+                .collect();
+            self.gamma_lut = (g, table);
+        }
+        let gamma = gamma.map(|_| &self.gamma_lut.1[..]);
         let brightness = ((p.brightness - 1.0).abs() > 1e-3).then(|| p.brightness.max(0.0));
         let fpn = (p.column_fpn != 0).then_some(&self.fpn_cols);
-        let noise = (p.noise != 0).then_some((p.noise_sigma, self.frame.wrapping_mul(2654435761)));
+        let noise = (p.noise != 0 && p.noise_sigma != 0.0)
+            .then_some((p.noise_sigma, self.frame.wrapping_mul(2654435761)));
         // Vignette (always on, subtle).
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
         let maxr2 = cx * cx + cy * cy;
         let invert = sensor.polarity() == Polarity::BlackHot;
-        let pal = sensor.palette();
-        let mut rgba = vec![0u8; n * 4];
-        par::rows(&mut rgba, w * 4, |y, out| {
-            let dy = y as f32 - cy;
-            for (x, px) in out.chunks_exact_mut(4).enumerate() {
-                let i = y * w + x;
-                let mut v = lin[i];
-                if let Some((base, k)) = detail {
-                    v = (base[i] + (v - base[i]) * k).clamp(0.0, 1.0);
+        let put = &put;
+        par::row_bands(&mut out[..n * ch], w * ch, |first, band| {
+            // The row's base: the vertical half of the box blur.
+            let mut base = vec![0f32; if detail.is_some() { w } else { 0 }];
+            let r = DETAIL_RADIUS as isize;
+            let inv = 1.0 / (2 * r + 1) as f32;
+            for (i, out) in band.chunks_exact_mut(w * ch).enumerate() {
+                let y = first + i;
+                if detail.is_some() {
+                    base.fill(0.0);
+                    for dy in -r..=r {
+                        let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                        for (o, &v) in base.iter_mut().zip(&tmp[sy * w..(sy + 1) * w]) {
+                            *o += v;
+                        }
+                    }
+                    for o in &mut base {
+                        *o *= inv;
+                    }
                 }
-                if let Some(g) = gamma {
-                    v = v.powf(g);
-                }
-                if let Some(b) = brightness {
-                    v = (v * b).clamp(0.0, 1.0);
-                }
-                if let Some(cols) = fpn {
-                    v = (v + cols[x]).clamp(0.0, 1.0);
-                }
-                if let Some((sigma, seed)) = noise {
-                    let g = hash(i as u32 ^ seed) - 0.5;
-                    v = (v + g * 2.0 * sigma).clamp(0.0, 1.0);
-                }
-                let dx = x as f32 - cx;
-                v *= 1.0 - 0.18 * ((dx * dx + dy * dy) / maxr2);
+                let dy = y as f32 - cy;
+                for (x, px) in out.chunks_exact_mut(ch).enumerate() {
+                    let i = y * w + x;
+                    let mut v = lin[i];
+                    if let Some(k) = detail {
+                        v = (base[x] + (v - base[x]) * k).clamp(0.0, 1.0);
+                    }
+                    if let Some(table) = gamma {
+                        // `v` is in 0..=1 here (clamped by the stretch and
+                        // the detail), so the index is inside the table.
+                        let f = v.clamp(0.0, 1.0) * GAMMA_STEPS as f32;
+                        let b = f as usize;
+                        let frac = f - b as f32;
+                        v = table[b] + (table[b + 1] - table[b]) * frac;
+                    }
+                    if let Some(b) = brightness {
+                        v = (v * b).clamp(0.0, 1.0);
+                    }
+                    if let Some(cols) = fpn {
+                        v = (v + cols[x]).clamp(0.0, 1.0);
+                    }
+                    if let Some((sigma, seed)) = noise {
+                        let g = hash(i as u32 ^ seed) - 0.5;
+                        v = (v + g * 2.0 * sigma).clamp(0.0, 1.0);
+                    }
+                    let dx = x as f32 - cx;
+                    v *= 1.0 - 0.18 * ((dx * dx + dy * dy) / maxr2);
 
-                let mut v = v.clamp(0.0, 1.0);
-                if invert {
-                    v = 1.0 - v;
+                    let mut v = v.clamp(0.0, 1.0);
+                    if invert {
+                        v = 1.0 - v;
+                    }
+                    put(v, px);
                 }
-                let c = palette_rgb(pal, v);
-                px[0] = to_u8(c[0]);
-                px[1] = to_u8(c[1]);
-                px[2] = to_u8(c[2]);
-                px[3] = 255;
             }
         });
-        RgbaFrame { w, h, rgba }
+    }
+}
+
+/// A buffer of rows that several threads write, each its own rows.
+struct SharedRows<T> {
+    ptr: *mut T,
+    len: usize,
+    row_len: usize,
+}
+
+// SAFETY: the pointer is to a `&mut [T]` this struct was made from and does
+// not outlive; `row`'s contract keeps the rows the threads take disjoint.
+unsafe impl<T: Send> Sync for SharedRows<T> {}
+
+impl<T> SharedRows<T> {
+    fn new(data: &mut [T], row_len: usize) -> Self {
+        SharedRows {
+            ptr: data.as_mut_ptr(),
+            len: data.len(),
+            row_len,
+        }
+    }
+
+    /// Row `y`.
+    ///
+    /// # Safety
+    ///
+    /// No two live results may be the same row, and none may outlive the
+    /// slice this was made from.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn row(&self, y: usize) -> &mut [T] {
+        let start = y * self.row_len;
+        assert!(start + self.row_len <= self.len, "row {y} out of range");
+        // SAFETY: in bounds (asserted); exclusive by the caller's contract.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), self.row_len) }
     }
 }
 
@@ -219,19 +381,11 @@ fn percentile_limits(data: &[f32], clip: f32) -> (f32, f32) {
     (to_v(blo), to_v(bhi.max(blo + 1)))
 }
 
-/// Plateau histogram equalization's mapping: a CDF with each bin's
-/// contribution clipped to a plateau so large uniform regions do not
-/// dominate the mapping.
-fn plateau_cdf(norm: &[f32], plateau: f32) -> Cdf {
-    let hist = merge(par::bands(norm, |band| {
-        let mut hist = [0u32; CDF_BINS];
-        for &v in band {
-            let b = (v.clamp(0.0, 1.0) * (CDF_BINS - 1) as f32) as usize;
-            hist[b] += 1;
-        }
-        hist
-    }));
-    let cap = (norm.len() as f32 * plateau).max(1.0) as u32;
+/// Plateau histogram equalization's mapping, from the stretched frame's
+/// histogram over `n` pixels: a CDF with each bin's contribution clipped to
+/// a plateau so large uniform regions do not dominate the mapping.
+fn plateau_cdf(hist: [u32; CDF_BINS], n: usize, plateau: f32) -> Cdf {
+    let cap = (n as f32 * plateau).max(1.0) as u32;
     let mut cdf = [0.0f32; CDF_BINS];
     let mut acc = 0.0f32;
     let mut total = 0.0f32;
@@ -274,39 +428,6 @@ impl Cdf {
         let c1 = self.0[(b + 1).min(CDF_BINS - 1)];
         c0 + (c1 - c0) * frac
     }
-}
-
-fn box_blur(src: &[f32], w: usize, h: usize, r: usize, tmp: &mut Vec<f32>, out: &mut Vec<f32>) {
-    tmp.resize(w * h, 0.0);
-    out.resize(w * h, 0.0);
-    let r = r.max(1) as isize;
-    let inv = 1.0 / (2 * r + 1) as f32;
-    // Horizontal: a running sum along each row.
-    par::rows(tmp, w, |y, row| {
-        let s = &src[y * w..(y + 1) * w];
-        let at = |x: isize| s[x.clamp(0, w as isize - 1) as usize];
-        let mut acc: f32 = (-r..=r).map(at).sum();
-        for (x, o) in row.iter_mut().enumerate() {
-            let x = x as isize;
-            *o = acc * inv;
-            acc += at(x + r + 1) - at(x - r);
-        }
-    });
-    // Vertical: each output row sums its window of rows, so the image is
-    // read along rows rather than down columns.
-    let tmp = &*tmp;
-    par::rows(out, w, |y, row| {
-        row.fill(0.0);
-        for dy in -r..=r {
-            let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
-            for (o, &v) in row.iter_mut().zip(&tmp[sy * w..(sy + 1) * w]) {
-                *o += v;
-            }
-        }
-        for o in row {
-            *o *= inv;
-        }
-    });
 }
 
 #[inline]

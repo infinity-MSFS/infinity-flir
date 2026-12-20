@@ -3,6 +3,8 @@
 
 //! The stream's raw layer bytes → floats (moved from flir-live).
 
+use std::sync::OnceLock;
+
 use flir_sensor::par;
 
 /// DXGI formats the nose colour layer arrives in.
@@ -17,41 +19,80 @@ pub const ROLE_COLOR: u32 = 2;
 
 /// A little-endian R32F layer, `w × h`.
 pub fn depth_f32(w: usize, h: usize, bytes: &[u8]) -> Option<Vec<f32>> {
-    let n = w * h;
-    if bytes.len() < n * 4 || w == 0 {
-        return None;
-    }
-    let mut depth = vec![0f32; n];
-    par::rows(&mut depth, w, |y, row| {
-        let src = &bytes[y * w * 4..(y + 1) * w * 4];
-        for (o, c) in row.iter_mut().zip(src.chunks_exact(4)) {
-            *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        }
-    });
-    Some(depth)
+    let mut depth = Vec::new();
+    depth_region(w, h, bytes, 0, 0, w, h, &mut depth).then_some(depth)
 }
 
 /// An HDR colour layer → linear RGB, `w × h × 3`. `None` for a format it
 /// does not know or a short buffer.
 pub fn linear_rgb(fmt: u32, w: usize, h: usize, bytes: &[u8]) -> Option<Vec<f32>> {
-    let n = w * h;
+    let mut rgb = Vec::new();
+    rgb_region(fmt, w, h, bytes, 0, 0, w, h, &mut rgb).then_some(rgb)
+}
+
+/// The `rw × rh` region at `(x0, y0)` of a little-endian R32F layer `w × h`,
+/// into `out` (resized). False, with `out` untouched, for a short buffer or
+/// a region outside the layer.
+#[allow(clippy::too_many_arguments)]
+pub fn depth_region(
+    w: usize,
+    h: usize,
+    bytes: &[u8],
+    x0: usize,
+    y0: usize,
+    rw: usize,
+    rh: usize,
+    out: &mut Vec<f32>,
+) -> bool {
+    if w == 0 || rw == 0 || rh == 0 || bytes.len() < w * h * 4 || x0 + rw > w || y0 + rh > h {
+        return false;
+    }
+    out.resize(rw * rh, 0.0);
+    par::rows(out, rw, |y, row| {
+        let at = ((y0 + y) * w + x0) * 4;
+        let src = &bytes[at..at + rw * 4];
+        for (o, c) in row.iter_mut().zip(src.chunks_exact(4)) {
+            *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        }
+    });
+    true
+}
+
+/// The `rw × rh` region at `(x0, y0)` of an HDR colour layer `w × h` →
+/// linear RGB, `rw × rh × 3`, into `out` (resized). False, with `out`
+/// untouched, for a format it does not know, a short buffer or a region
+/// outside the layer.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb_region(
+    fmt: u32,
+    w: usize,
+    h: usize,
+    bytes: &[u8],
+    x0: usize,
+    y0: usize,
+    rw: usize,
+    rh: usize,
+    out: &mut Vec<f32>,
+) -> bool {
     let stride = match fmt {
         DXGI_R11G11B10_FLOAT => 4,
         DXGI_R16G16B16A16_FLOAT => 8,
-        _ => return None,
+        _ => return false,
     };
-    if bytes.len() < n * stride || w == 0 {
-        return None;
+    if w == 0 || rw == 0 || rh == 0 || bytes.len() < w * h * stride || x0 + rw > w || y0 + rh > h {
+        return false;
     }
-    let mut rgb = vec![0f32; n * 3];
-    par::rows(&mut rgb, w * 3, |y, row| {
-        let src = &bytes[y * w * stride..(y + 1) * w * stride];
+    let (t11, t10) = small_float_tables();
+    out.resize(rw * rh * 3, 0.0);
+    par::rows(out, rw * 3, |y, row| {
+        let at = ((y0 + y) * w + x0) * stride;
+        let src = &bytes[at..at + rw * stride];
         for (o, b) in row.chunks_exact_mut(3).zip(src.chunks_exact(stride)) {
             if stride == 4 {
                 let u = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                o[0] = f11(u & 0x7ff);
-                o[1] = f11((u >> 11) & 0x7ff);
-                o[2] = f10(((u >> 22) & 0x3ff) as u16);
+                o[0] = t11[(u & 0x7ff) as usize];
+                o[1] = t11[((u >> 11) & 0x7ff) as usize];
+                o[2] = t10[((u >> 22) & 0x3ff) as usize];
             } else {
                 for (c, v) in o.iter_mut().enumerate() {
                     *v = half_to_f32(u16::from_le_bytes([b[c * 2], b[c * 2 + 1]]));
@@ -59,7 +100,26 @@ pub fn linear_rgb(fmt: u32, w: usize, h: usize, bytes: &[u8]) -> Option<Vec<f32>
             }
         }
     });
-    Some(rgb)
+    true
+}
+
+/// [`f11`] and [`f10`] for every bit pattern: a colour pixel is three
+/// lookups, not three `powi`.
+fn small_float_tables() -> (&'static [f32; 2048], &'static [f32; 1024]) {
+    type Tables = (Box<[f32; 2048]>, Box<[f32; 1024]>);
+    static TABLES: OnceLock<Tables> = OnceLock::new();
+    let (a, b) = TABLES.get_or_init(|| {
+        let mut t11 = Box::new([0f32; 2048]);
+        for (u, v) in t11.iter_mut().enumerate() {
+            *v = f11(u as u32);
+        }
+        let mut t10 = Box::new([0f32; 1024]);
+        for (u, v) in t10.iter_mut().enumerate() {
+            *v = f10(u as u16);
+        }
+        (t11, t10)
+    });
+    (a, b)
 }
 
 /// 11-bit float (5-bit exp, 6-bit mantissa, no sign) → f32.
@@ -110,6 +170,57 @@ mod tests {
         assert_eq!(f10(15 << 5), 1.0);
         assert_eq!(half_to_f32(0x3c00), 1.0);
         assert_eq!(half_to_f32(0xbc00), -1.0);
+    }
+
+    /// A region is the same pixels the whole layer decodes to, for both
+    /// colour packings and the depth.
+    #[test]
+    fn a_region_is_the_whole_layers_pixels() {
+        let (w, h) = (9usize, 7usize);
+        let bytes: Vec<u8> = (0..w * h * 8).map(|i| (i * 37 % 251) as u8).collect();
+        let (x0, y0, rw, rh) = (2, 1, 5, 4);
+        for (fmt, ch) in [(DXGI_R11G11B10_FLOAT, 4), (DXGI_R16G16B16A16_FLOAT, 8)] {
+            let whole = linear_rgb(fmt, w, h, &bytes[..w * h * ch]).unwrap();
+            let mut part = Vec::new();
+            assert!(rgb_region(fmt, w, h, &bytes, x0, y0, rw, rh, &mut part));
+            for y in 0..rh {
+                for x in 0..rw {
+                    let (a, b) = ((y * rw + x) * 3, ((y0 + y) * w + x0 + x) * 3);
+                    // Bit patterns, so a NaN compares equal to itself.
+                    assert_eq!(
+                        part[a..a + 3]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        whole[b..b + 3]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        let whole = depth_f32(w, h, &bytes).unwrap();
+        let mut part = Vec::new();
+        assert!(depth_region(w, h, &bytes, x0, y0, rw, rh, &mut part));
+        for y in 0..rh {
+            let b = (y0 + y) * w + x0;
+            assert_eq!(
+                part[y * rw..(y + 1) * rw]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                whole[b..b + rw]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            !depth_region(w, h, &bytes, 6, 0, 5, 4, &mut part),
+            "outside"
+        );
+        assert!(!rgb_region(99, w, h, &bytes, 0, 0, 1, 1, &mut part));
     }
 
     #[test]

@@ -10,6 +10,15 @@
 //!
 //! ```text
 //! gauge   ──event  STATE_EVENT  (StateReport, ~15 Hz)──────────►  manager
+//! manager ──event  FRAME_EVENT  (Piece, no ack, several a frame)─►  gauge
+//! gauge   ──event  RX_EVENT     (RxReport, one per frame shown)──►  manager
+//! ```
+//!
+//! That is the stream a gauge reporting [`PROTO_EVENTS`] gets ([`event`]).
+//! One that predates it reports no protocol and is sent the older stream,
+//! which every gauge still takes:
+//!
+//! ```text
 //! manager ──command CHUNK_COMMAND (Chunk, acked, one per piece)──►  gauge
 //! ```
 //!
@@ -31,9 +40,18 @@
 //! Both ends depend on THIS crate, so the names and shapes cannot drift.
 //! No panics, no `unsafe`, no OS calls: it builds for `wasm32-wasip1`.
 
+pub mod event;
+pub mod grain;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
+
+pub use event::{
+    Decoder, Encoder, FRAME_EVENT, PIECE_BYTES, PROTO_EVENTS, Packed, Picture, Piece, Push,
+    RX_EVENT, Refusal, RxReport,
+};
+pub use grain::Grain;
 
 /// Gauge → manager, fire-and-forget: a [`StateReport`].
 pub const STATE_EVENT: &str = "flir.state";
@@ -80,6 +98,10 @@ pub struct StateReport {
     /// gauges asking at once. Empty from a gauge that predates it.
     #[serde(default)]
     pub source: String,
+    /// The newest frame stream it takes: [`PROTO_EVENTS`], or 0 from a gauge
+    /// that only knows [`CHUNK_COMMAND`].
+    #[serde(default)]
+    pub proto: u32,
 }
 
 /// A gauge leaving: it will send no more reports.
@@ -520,6 +542,7 @@ mod tests {
         assert_eq!(v["seq"], 9);
         let s: StateReport = serde_json::from_str(r#"{"active":true,"size":512}"#).unwrap();
         assert!(s.active && s.size == 512 && s.polarity == 0 && s.env == EnvReport::default());
+        assert_eq!(s.proto, 0, "a gauge that predates the event stream");
     }
 
     #[test]

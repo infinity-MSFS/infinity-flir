@@ -29,9 +29,9 @@ pub mod decode;
 
 use flir_env::Environment;
 use flir_env::planck::RadianceLut;
-use flir_scene::cpu::depth_to_scene;
+use flir_scene::cpu::{depth_to_scene, depth_to_scene_into};
 use flir_sensor::Sensor;
-use flir_sensor::cpu::{RgbaFrame, SensorState};
+use flir_sensor::cpu::{RgbaFrame, ScalarFrame, SensorState};
 use flir_types::{Band, EnvironmentWire, Palette, SensorParams};
 
 pub use clouds::CloudParams;
@@ -190,6 +190,12 @@ pub struct Pipeline {
     pub params: SensorParams,
     /// The cloud composite's knobs.
     pub clouds: CloudParams,
+    /// Working buffers, kept so a frame allocates only what it returns: the
+    /// centre square's depth and colour, the scene, the developed picture.
+    depth: Vec<f32>,
+    rgb: Vec<f32>,
+    scene: ScalarFrame,
+    gray: Vec<u8>,
 }
 
 impl Default for Pipeline {
@@ -206,6 +212,14 @@ impl Pipeline {
             lut_mwir: RadianceLut::build(Band::Mwir),
             params,
             clouds: CloudParams::default(),
+            depth: Vec::new(),
+            rgb: Vec::new(),
+            scene: ScalarFrame {
+                w: 0,
+                h: 0,
+                data: Vec::new(),
+            },
+            gray: Vec::new(),
         }
     }
 
@@ -259,36 +273,96 @@ impl Pipeline {
         if side == 0 || depth.len() != w * h {
             return Gray::blank(size);
         }
-        let img = if side == w && side == h {
-            self.develop(depth, w, h, rgb, env)
+        if side == w && side == h {
+            return self.gray_square(depth, rgb, side, env, size);
+        }
+        let (x0, y0) = ((w - side) / 2, (h - side) / 2);
+        let mut square_depth = std::mem::take(&mut self.depth);
+        let mut square_rgb = std::mem::take(&mut self.rgb);
+        crop(depth, w, 1, x0, y0, side, &mut square_depth);
+        if let Some(c) = rgb {
+            crop(c, w, 3, x0, y0, side, &mut square_rgb);
+        }
+        let rgb = rgb.map(|_| &square_rgb[..]);
+        let gray = self.gray_square(&square_depth, rgb, side, env, size);
+        self.depth = square_depth;
+        self.rgb = square_rgb;
+        gray
+    }
+
+    /// [`develop_square`](Self::develop_square) straight from the stream's
+    /// layer bytes: `depth` a little-endian R32F layer and `colour` an HDR
+    /// layer in a format [`decode::rgb_region`] knows, both `w × h`. Only
+    /// the centre square is decoded at all, which is what a stream consumer
+    /// wants: nothing is converted that the display will not show.
+    ///
+    /// A blank picture for a short depth layer; a colour layer that does not
+    /// decode only loses the clouds.
+    pub fn develop_layers(
+        &mut self,
+        depth: &[u8],
+        colour: Option<(u32, &[u8])>,
+        w: usize,
+        h: usize,
+        env: &EnvironmentWire,
+        size: usize,
+    ) -> Gray {
+        let side = w.min(h);
+        let (x0, y0) = ((w - side) / 2, (h - side) / 2);
+        let mut square_depth = std::mem::take(&mut self.depth);
+        let mut square_rgb = std::mem::take(&mut self.rgb);
+        let gray = if decode::depth_region(w, h, depth, x0, y0, side, side, &mut square_depth) {
+            let rgb = colour
+                .filter(|(fmt, bytes)| {
+                    decode::rgb_region(*fmt, w, h, bytes, x0, y0, side, side, &mut square_rgb)
+                })
+                .map(|_| &square_rgb[..]);
+            self.gray_square(&square_depth, rgb, side, env, size)
         } else {
-            let (x0, y0) = ((w - side) / 2, (h - side) / 2);
-            let depth = crop(depth, w, 1, x0, y0, side);
-            let rgb = rgb.map(|c| crop(c, w, 3, x0, y0, side));
-            self.develop(&depth, side, side, rgb.as_deref(), env)
+            Gray::blank(size)
         };
-        let palette = match self.params.palette_u8 {
-            1 => Palette::Gray,
-            2 => Palette::Ironbow,
-            _ => Palette::PhosphorGreen,
+        self.depth = square_depth;
+        self.rgb = square_rgb;
+        gray
+    }
+
+    /// Develops a `side × side` depth (and colour) square and resamples it
+    /// to the display's `size × size`.
+    fn gray_square(
+        &mut self,
+        depth: &[f32],
+        rgb: Option<&[f32]>,
+        side: usize,
+        env: &EnvironmentWire,
+        size: usize,
+    ) -> Gray {
+        let env = Environment::from_wire(env);
+        let lut = if self.params.band_u8 == Band::Mwir as u8 {
+            &self.lut_mwir
+        } else {
+            &self.lut_lwir
         };
-        // Gray and resample in one pass over the developed picture.
-        square(&img.rgba, img.w, img.h, 4, size, |p| match palette {
-            Palette::Gray => p[0],
-            _ => p[0].max(p[1]).max(p[2]),
-        })
+        depth_to_scene_into(depth, side, side, &env, lut, &mut self.scene);
+        if let Some(rgb) = rgb {
+            clouds::composite(&mut self.scene, rgb, &env, lut, &self.clouds);
+        }
+        // One intensity byte a pixel: with a coloured palette, its brightest
+        // channel ([`Gray::from_rgba`]'s rule).
+        self.sensor_state
+            .process_gray(&self.scene, &Sensor::new(self.params), &mut self.gray);
+        square(&self.gray, side, side, 1, size, |p| p[0])
     }
 }
 
 /// The `side × side` square at `(x0, y0)` of a row-major image `w` pixels
-/// wide with `ch` values per pixel.
-fn crop(src: &[f32], w: usize, ch: usize, x0: usize, y0: usize, side: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(side * side * ch);
+/// wide with `ch` values per pixel, into `out`.
+fn crop(src: &[f32], w: usize, ch: usize, x0: usize, y0: usize, side: usize, out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(side * side * ch);
     for y in y0..y0 + side {
         let row = (y * w + x0) * ch;
         out.extend_from_slice(&src[row..row + side * ch]);
     }
-    out
 }
 
 #[cfg(test)]
@@ -323,5 +397,51 @@ mod tests {
         let top: u32 = g.data[..32 * 4].iter().map(|&v| u32::from(v)).sum();
         let bottom: u32 = g.data[32 * 28..].iter().map(|&v| u32::from(v)).sum();
         assert_ne!(top, bottom, "sky and ground must not develop identically");
+    }
+
+    /// The byte path decodes only the centre square, and develops the same
+    /// picture the float path does from the whole decoded layers.
+    #[test]
+    fn layers_develop_to_the_picture_their_decoded_floats_do() {
+        let (w, h) = (96usize, 54usize);
+        let depth: Vec<f32> = (0..w * h)
+            .map(|i| {
+                if i / w < h / 3 {
+                    0.0
+                } else {
+                    1e-4 + (i % w) as f32 * 3e-6
+                }
+            })
+            .collect();
+        let depth_bytes: Vec<u8> = depth.iter().flat_map(|d| d.to_le_bytes()).collect();
+        // A colour layer with a bright white band: clouds.
+        let colour: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v: u32 = if (i / w) % 9 < 3 { 15 << 6 } else { 12 << 6 };
+                (v | v << 11 | (v >> 1) << 22).to_le_bytes()
+            })
+            .collect();
+        let fmt = decode::DXGI_R11G11B10_FLOAT;
+        let rgb = decode::linear_rgb(fmt, w, h, &colour).unwrap();
+        let (mut a, mut b) = (Pipeline::default(), Pipeline::default());
+        for _ in 0..3 {
+            let from_floats = a.develop_square(&depth, w, h, Some(&rgb), &default_env(), 40);
+            let from_bytes =
+                b.develop_layers(&depth_bytes, Some((fmt, &colour)), w, h, &default_env(), 40);
+            assert_eq!(from_floats, from_bytes);
+        }
+        // An unknown colour format only loses the clouds; a short depth is blank.
+        let plain = Pipeline::default().develop_square(&depth, w, h, None, &default_env(), 40);
+        let no_clouds = Pipeline::default().develop_layers(
+            &depth_bytes,
+            Some((99, &colour)),
+            w,
+            h,
+            &default_env(),
+            40,
+        );
+        assert_eq!(plain, no_clouds);
+        let short = Pipeline::default().develop_layers(&[0; 8], None, w, h, &default_env(), 40);
+        assert_eq!(short, Gray::blank(40));
     }
 }

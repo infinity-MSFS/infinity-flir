@@ -33,6 +33,25 @@ pub fn depth_to_scene(
     env: &Environment,
     lut: &RadianceLut,
 ) -> ScalarFrame {
+    let mut scene = ScalarFrame {
+        w,
+        h,
+        data: Vec::new(),
+    };
+    depth_to_scene_into(depth, w, h, env, lut, &mut scene);
+    scene
+}
+
+/// [`depth_to_scene`] into a frame the caller keeps, so a stream of frames
+/// allocates once.
+pub fn depth_to_scene_into(
+    depth: &[f32],
+    w: usize,
+    h: usize,
+    env: &Environment,
+    lut: &RadianceLut,
+    scene: &mut ScalarFrame,
+) {
     let ext = env.extinction_per_m(Band::Lwir);
     let ambient = env.ambient_temp_c;
     let day = env.is_day();
@@ -48,8 +67,10 @@ pub fn depth_to_scene(
         depth[yi * w + xi]
     };
     let l_path = lut.lookup(t_path);
-    let mut data = vec![0f32; w * h];
-    par::rows(&mut data, w, |y, row| {
+    scene.w = w;
+    scene.h = h;
+    scene.data.resize(w * h, 0.0);
+    par::rows(&mut scene.data, w, |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
             let d = depth[y * w + x];
             if d <= 1e-6 {
@@ -78,7 +99,6 @@ pub fn depth_to_scene(
             *out = tau * l_surf + (1.0 - tau) * l_path;
         }
     });
-    ScalarFrame { w, h, data }
 }
 
 /// Full-geometry scene: the depth-only proxy, but with the depth-gradient relief
