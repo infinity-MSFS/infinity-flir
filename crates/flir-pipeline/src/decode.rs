@@ -13,9 +13,16 @@ pub const DXGI_R16G16B16A16_FLOAT: u32 = 10;
 /// The depth layer's format, R32_FLOAT.
 pub const DXGI_R32_FLOAT: u32 = 41;
 
+/// The cloud layers' format, R16_FLOAT.
+pub const DXGI_R16_FLOAT: u32 = 54;
+
 /// The stream's layer roles.
 pub const ROLE_DEPTH: u32 = 0;
 pub const ROLE_COLOR: u32 = 2;
+/// The sim's cloud opacity, 0 clear to 1 opaque (R16_FLOAT).
+pub const ROLE_CLOUD: u32 = 3;
+/// Linear depth in metres with the cloud's range folded in (R16_FLOAT).
+pub const ROLE_CLOUD_RANGE: u32 = 4;
 
 /// A little-endian R32F layer, `w × h`.
 pub fn depth_f32(w: usize, h: usize, bytes: &[u8]) -> Option<Vec<f32>> {
@@ -103,6 +110,41 @@ pub fn rgb_region(
     true
 }
 
+/// The `rw × rh` region at `(x0, y0)` of a little-endian R16_FLOAT layer
+/// `w × h`, into `out` (resized). False, with `out` untouched, for a short
+/// buffer or a region outside the layer.
+#[allow(clippy::too_many_arguments)]
+pub fn half_region(
+    w: usize,
+    h: usize,
+    bytes: &[u8],
+    x0: usize,
+    y0: usize,
+    rw: usize,
+    rh: usize,
+    out: &mut Vec<f32>,
+) -> bool {
+    if w == 0 || rw == 0 || rh == 0 || bytes.len() < w * h * 2 || x0 + rw > w || y0 + rh > h {
+        return false;
+    }
+    let table = half_table();
+    out.resize(rw * rh, 0.0);
+    par::rows(out, rw, |y, row| {
+        let at = ((y0 + y) * w + x0) * 2;
+        let src = &bytes[at..at + rw * 2];
+        for (o, c) in row.iter_mut().zip(src.chunks_exact(2)) {
+            *o = table[usize::from(u16::from_le_bytes([c[0], c[1]]))];
+        }
+    });
+    true
+}
+
+/// [`half_to_f32`] for every bit pattern: a pixel is one lookup.
+fn half_table() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| (0..=u16::MAX).map(half_to_f32).collect())
+}
+
 /// [`f11`] and [`f10`] for every bit pattern: a colour pixel is three
 /// lookups, not three `powi`.
 fn small_float_tables() -> (&'static [f32; 2048], &'static [f32; 1024]) {
@@ -162,6 +204,25 @@ pub fn half_to_f32(h: u16) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A half layer's region is those pixels of the whole layer.
+    #[test]
+    fn a_half_region_is_the_whole_layers_pixels() {
+        let (w, h) = (5usize, 4usize);
+        // 0.5, 1.0, 2.0, ... as halves: exponent 14 + i, mantissa 0.
+        let bytes: Vec<u8> = (0..w * h)
+            .flat_map(|i| (((14 + i as u16 % 8) << 10) | (i as u16 & 3)).to_le_bytes())
+            .collect();
+        let mut whole = Vec::new();
+        assert!(half_region(w, h, &bytes, 0, 0, w, h, &mut whole));
+        assert_eq!(whole[0], 0.5);
+        assert_eq!(whole[1], half_to_f32((15 << 10) | 1));
+        let mut part = Vec::new();
+        assert!(half_region(w, h, &bytes, 1, 2, 3, 2, &mut part));
+        assert_eq!(part, [&whole[11..14], &whole[16..19]].concat());
+        assert!(!half_region(w, h, &bytes[..9], 0, 0, w, h, &mut part));
+        assert!(!half_region(w, h, &bytes, 3, 0, 3, 1, &mut part));
+    }
 
     #[test]
     fn small_floats_decode() {

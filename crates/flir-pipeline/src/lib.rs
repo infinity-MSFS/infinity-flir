@@ -6,7 +6,9 @@
 //!
 //! ```text
 //! viewports frame ──► depth (R32F) ─┐
-//!                 └─► colour (R11G11B10 / RGBA16F) ─► clouds ─┐
+//!                 ├─► cloud opacity + range (R16F), when streamed ─┐
+//!                 └─► colour (R11G11B10 / RGBA16F) ─► clouds ◄─────┘
+//!                                                       │
 //! EnvironmentWire ──► Environment ──► depth_to_scene ─────────►┴─► SensorState ─► gray
 //!                                                       crop/resample ◄──┘
 //! ```
@@ -15,8 +17,9 @@
 //!   sensor's AGC/FPN state, the radiance tables). Develop ONCE per new
 //!   stream frame: every call advances the AGC and the noise frame counter.
 //! * [`decode`] turns the stream's raw layer bytes into floats.
-//! * [`clouds`] is the colour-buffer cloud composite (clouds never write
-//!   depth, so the depth-only scene would see straight through them).
+//! * [`clouds`] is the cloud composite (clouds never write depth, so the
+//!   depth-only scene would see straight through them): from the sim's own
+//!   cloud layer when the frame has it, else from the colour.
 //! * [`Gray::crop_square`] cuts the centre square and resamples it — a nose
 //!   camera whose VERTICAL fov is a square display's field gives exactly
 //!   that field in its centre `h × h` (square pixels), so this is the whole
@@ -34,7 +37,35 @@ use flir_sensor::Sensor;
 use flir_sensor::cpu::{RgbaFrame, ScalarFrame, SensorState};
 use flir_types::{Band, EnvironmentWire, Palette, SensorParams};
 
-pub use clouds::CloudParams;
+pub use clouds::{CloudParams, View};
+
+/// One stream frame's layers as their raw bytes, all `w × h`.
+#[derive(Debug, Clone, Copy)]
+pub struct Layers<'a> {
+    /// Little-endian R32F, reversed-Z.
+    pub depth: &'a [u8],
+    /// An HDR layer in a format [`decode::rgb_region`] knows, and that
+    /// format.
+    pub colour: Option<(u32, &'a [u8])>,
+    /// The sim's cloud layer, when the stream carries it.
+    pub cloud: Option<CloudBytes<'a>>,
+}
+
+/// The sim's cloud layer as the stream carries it: two R16_FLOAT layers.
+#[derive(Debug, Clone, Copy)]
+pub struct CloudBytes<'a> {
+    /// [`decode::ROLE_CLOUD`]: 0 clear to 1 opaque.
+    pub opacity: &'a [u8],
+    /// [`decode::ROLE_CLOUD_RANGE`]: metres, cloud included.
+    pub range: &'a [u8],
+}
+
+/// Frames a cloud layer is kept for when the stream sends frames without
+/// one. The capture takes the layer when the sim offers it and never waits
+/// for it, so a frame can come without; the last layer, a frame or two
+/// old, is a truer picture of the sky than changing to the colour test and
+/// back. Half a second at 60 fps, after which the layer is taken as gone.
+const CLOUD_HOLD_FRAMES: u32 = 30;
 
 /// The tuned default sensor look (flir-live's preset): clip 0.03, plateau
 /// 0.33, gamma 5.5, brightness 0.52, strong detail enhancement, no noise.
@@ -190,6 +221,14 @@ pub struct Pipeline {
     pub params: SensorParams,
     /// The cloud composite's knobs.
     pub clouds: CloudParams,
+    /// Where the picture looks, when the caller knows: puts a cloud from
+    /// the sim's cloud layer at its own height.
+    pub view: Option<View>,
+    /// The centre square of the last cloud layer a frame came with, and
+    /// how many frames ago that was (`u32::MAX`: never).
+    cloud_opacity: Vec<f32>,
+    cloud_range: Vec<f32>,
+    cloud_age: u32,
     /// Working buffers, kept so a frame allocates only what it returns: the
     /// centre square's depth and colour, the scene, the developed picture.
     depth: Vec<f32>,
@@ -212,6 +251,10 @@ impl Pipeline {
             lut_mwir: RadianceLut::build(Band::Mwir),
             params,
             clouds: CloudParams::default(),
+            view: None,
+            cloud_opacity: Vec::new(),
+            cloud_range: Vec::new(),
+            cloud_age: u32::MAX,
             depth: Vec::new(),
             rgb: Vec::new(),
             scene: ScalarFrame {
@@ -226,6 +269,7 @@ impl Pipeline {
     /// Forget AGC history (e.g. after the stream restarts on a new scene).
     pub fn reset(&mut self) {
         self.sensor_state.reset();
+        self.cloud_age = u32::MAX;
     }
 
     fn lut(&self) -> &RadianceLut {
@@ -250,7 +294,7 @@ impl Pipeline {
         let env = Environment::from_wire(env);
         let mut scene = depth_to_scene(depth, w, h, &env, self.lut());
         if let Some(rgb) = rgb {
-            clouds::composite(&mut scene, rgb, &env, self.lut(), &self.clouds);
+            clouds::composite(&mut scene, depth, rgb, &env, self.lut(), &self.clouds);
         }
         self.sensor_state.process(&scene, &Sensor::new(self.params))
     }
@@ -307,11 +351,43 @@ impl Pipeline {
         env: &EnvironmentWire,
         size: usize,
     ) -> Gray {
+        let layers = Layers {
+            depth,
+            colour,
+            cloud: None,
+        };
+        self.develop_frame(&layers, w, h, env, size)
+    }
+
+    /// [`develop_layers`](Self::develop_layers) for a frame that may carry
+    /// the sim's cloud layer. With one, the clouds are the sim's own
+    /// ([`clouds::composite_layer`]) and the colour is not looked at;
+    /// without, the last layer is used while it is fresh
+    /// ([`CLOUD_HOLD_FRAMES`]), and after that the colour.
+    pub fn develop_frame(
+        &mut self,
+        layers: &Layers,
+        w: usize,
+        h: usize,
+        env: &EnvironmentWire,
+        size: usize,
+    ) -> Gray {
+        let (depth, colour) = (layers.depth, layers.colour);
         let side = w.min(h);
         let (x0, y0) = ((w - side) / 2, (h - side) / 2);
         let mut square_depth = std::mem::take(&mut self.depth);
         let mut square_rgb = std::mem::take(&mut self.rgb);
         let gray = if decode::depth_region(w, h, depth, x0, y0, side, side, &mut square_depth) {
+            let fresh = layers.cloud.is_some_and(|c| {
+                let region = (x0, y0, side);
+                decode_cloud(w, h, c.opacity, region, &mut self.cloud_opacity)
+                    && decode_cloud(w, h, c.range, region, &mut self.cloud_range)
+            });
+            self.cloud_age = if fresh {
+                0
+            } else {
+                self.cloud_age.saturating_add(1)
+            };
             let rgb = colour
                 .filter(|(fmt, bytes)| {
                     decode::rgb_region(*fmt, w, h, bytes, x0, y0, side, side, &mut square_rgb)
@@ -343,8 +419,18 @@ impl Pipeline {
             &self.lut_lwir
         };
         depth_to_scene_into(depth, side, side, &env, lut, &mut self.scene);
-        if let Some(rgb) = rgb {
-            clouds::composite(&mut self.scene, rgb, &env, lut, &self.clouds);
+        let held = self.cloud_age <= CLOUD_HOLD_FRAMES
+            && self.cloud_opacity.len() == side * side
+            && self.cloud_range.len() == side * side;
+        if held {
+            let layer = clouds::CloudLayer {
+                opacity: &self.cloud_opacity,
+                range_m: &self.cloud_range,
+            };
+            let view = self.view.as_ref();
+            clouds::composite_layer(&mut self.scene, &layer, view, &env, lut, &self.clouds);
+        } else if let Some(rgb) = rgb {
+            clouds::composite(&mut self.scene, depth, rgb, &env, lut, &self.clouds);
         }
         // One intensity byte a pixel: with a coloured palette, its brightest
         // channel ([`Gray::from_rgba`]'s rule).
@@ -352,6 +438,20 @@ impl Pipeline {
             .process_gray(&self.scene, &Sensor::new(self.params), &mut self.gray);
         square(&self.gray, side, side, 1, size, |p| p[0])
     }
+}
+
+/// The `side × side` square at `(x0, y0)` (`region` is those three) of an
+/// R16_FLOAT cloud layer `w × h`, into `out`. False for a layer that is
+/// short.
+fn decode_cloud(
+    w: usize,
+    h: usize,
+    bytes: &[u8],
+    region: (usize, usize, usize),
+    out: &mut Vec<f32>,
+) -> bool {
+    let (x0, y0, side) = region;
+    decode::half_region(w, h, bytes, x0, y0, side, side, out)
 }
 
 /// The `side × side` square at `(x0, y0)` of a row-major image `w` pixels
@@ -443,5 +543,90 @@ mod tests {
         assert_eq!(plain, no_clouds);
         let short = Pipeline::default().develop_layers(&[0; 8], None, w, h, &default_env(), 40);
         assert_eq!(short, Gray::blank(40));
+    }
+
+    /// A sky-over-ground frame with a white band in the sky's colour, and
+    /// a cloud layer that is opaque over the left half of the sky only.
+    fn cloudy_frame() -> (usize, usize, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let (w, h) = (64usize, 64usize);
+        let depth: Vec<u8> = (0..w * h)
+            .flat_map(|i| (if i / w < h / 2 { 0.0f32 } else { 1e-4 }).to_le_bytes())
+            .collect();
+        let colour: Vec<u8> = (0..w * h)
+            .flat_map(|_| {
+                let v: u32 = 12 << 6;
+                (v | v << 11 | (v >> 1) << 22).to_le_bytes()
+            })
+            .collect();
+        let half = |v: u16| v.to_le_bytes();
+        // 1.0 and 256.0 as halves; 0 and the far clamp elsewhere.
+        let cloudy = |i: usize| i / w < h / 2 && i % w < w / 2;
+        let opacity: Vec<u8> = (0..w * h)
+            .flat_map(|i| half(if cloudy(i) { 15 << 10 } else { 0 }))
+            .collect();
+        let range: Vec<u8> = (0..w * h)
+            .flat_map(|i| half(if cloudy(i) { 23 << 10 } else { 0x7bff }))
+            .collect();
+        (w, h, depth, colour, opacity, range)
+    }
+
+    /// The sim's cloud layer decides where the clouds are, and goes on
+    /// deciding for a few frames that come without it.
+    #[test]
+    fn the_cloud_layer_is_used_and_held_over_frames_without_it() {
+        let (w, h, depth, colour, opacity, range) = cloudy_frame();
+        let fmt = decode::DXGI_R11G11B10_FLOAT;
+        let with = Layers {
+            depth: &depth,
+            colour: Some((fmt, &colour)),
+            cloud: Some(CloudBytes {
+                opacity: &opacity,
+                range: &range,
+            }),
+        };
+        let without = Layers {
+            cloud: None,
+            ..with
+        };
+        // How far apart the left and right of the sky are, in gray levels
+        // a pixel. The sensor's fixed pattern alone is under one.
+        let split = |g: &Gray| -> u32 {
+            let sum = |xs: std::ops::Range<usize>| -> u32 {
+                xs.map(|x| u32::from(g.data[4 * 32 + x])).sum()
+            };
+            sum(2..14).abs_diff(sum(18..30)) / 12
+        };
+        // A plain tone curve: the HUD's gamma puts every sky at black.
+        let plain = SensorParams {
+            gamma: 1.0,
+            detail: 0,
+            ..hud_params()
+        };
+        let mut p = Pipeline::new(plain);
+        let mut g = p.develop_frame(&with, w, h, &default_env(), 32);
+        for _ in 0..10 {
+            g = p.develop_frame(&with, w, h, &default_env(), 32);
+        }
+        assert!(split(&g) > 20, "cloud on the left only: {}", split(&g));
+        // Frames without the layer: the last one holds...
+        let held = p.develop_frame(&without, w, h, &default_env(), 32);
+        assert!(split(&held) > 20, "held: {}", split(&held));
+        // ...and then it is gone, and the sky is one sky again.
+        for _ in 0..CLOUD_HOLD_FRAMES + 10 {
+            g = p.develop_frame(&without, w, h, &default_env(), 32);
+        }
+        assert!(split(&g) < 2, "the layer is forgotten: {}", split(&g));
+        // A layer too short to be one is no layer.
+        let short = Layers {
+            cloud: Some(CloudBytes {
+                opacity: &opacity[..8],
+                range: &range,
+            }),
+            ..with
+        };
+        assert_eq!(
+            Pipeline::new(plain).develop_frame(&short, w, h, &default_env(), 32),
+            Pipeline::new(plain).develop_frame(&without, w, h, &default_env(), 32)
+        );
     }
 }
